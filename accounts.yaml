@@ -14,6 +14,6 @@ accounts:
     refresh_token_env: "YT_REFRESH_TOKEN_ROBLOX"
     # Option 2 (fallback token JSON file from scripts/yt_auth.py):
     token_file: "secrets/yt_roblox.json"
-    default_privacy: "unlisted"   # change to "public" after first test
+    default_privacy: "public"
     category_id: "20"             # Gaming
     made_for_kids: false
