@@ -8,7 +8,9 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRANCH="${1:-main}"
 VENV_PY="${APP_DIR}/venv/bin/python3"
 VENV_PIP="${APP_DIR}/venv/bin/pip"
-SERVICES=("roblox-bot.service" "roblox-worker.service")
+# Restart worker BEFORE bot so triggering /update from Telegram doesn't kill
+# update.sh mid-run before the worker is restarted.
+SERVICES=("roblox-worker.service" "roblox-bot.service")
 
 cd "$APP_DIR"
 

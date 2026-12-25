@@ -55,17 +55,43 @@ def _icon(platform: str) -> str:
     return "📸" if platform == "instagram" else "▶️" if platform == "youtube" else "📺"
 
 
-def _send_or_edit_telegram(chat_id: int, text: str, msg_id: int | None = None) -> None:
+def _friendly_error(raw: str) -> str:
+    """Turn noisy yt-dlp/API errors into short, readable messages."""
+    text = (raw or "Unknown error").strip()
+    low = text.lower()
+    if "tiktok" in low and ("unexpected response" in low or "blocked" in low):
+        return "TikTok blocked the request (both yt-dlp and fallback failed). Try again in a moment."
+    if "login required" in low or "cookies" in low:
+        return "Platform asked for login/cookies. Add secrets/cookies.txt to unlock."
+    if "video unavailable" in low or "private video" in low:
+        return "This video is private, deleted, or unavailable."
+    # Strip boilerplate yt-dlp GitHub report suffix
+    for marker in ("; please report this issue", "please report this issue"):
+        idx = low.find(marker)
+        if idx != -1:
+            text = text[:idx].strip()
+    text = text.replace("ERROR:", "").strip()
+    return text[:180]
+
+
+def _send_or_edit_telegram(
+    chat_id: int,
+    text: str,
+    msg_id: int | None = None,
+    reply_markup: dict | None = None,
+) -> None:
     token = _get_bot_token()
     if not token:
         return
     base = f"https://api.telegram.org/bot{token}"
-    payload = {
+    payload: dict = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     try:
         if msg_id:
             resp = _TG_SESSION.post(
@@ -223,13 +249,17 @@ def process_job(job: dict) -> None:
         safe_url = html.escape(remote_url)
         _send_or_edit_telegram(
             chat_id,
-            f"{header}\n✅ <b>Published!</b>\n<code>{_render_bar(100)}</code> 100%\n\n🔗 <a href=\"{safe_url}\">View Post</a>",
+            f"{header}\n✅ <b>Published!</b>\n<code>{_render_bar(100)}</code> 100%",
             msg_id,
+            reply_markup={
+                "inline_keyboard": [[{"text": "🔗 View Post", "url": remote_url}]]
+            },
         )
         logger.info("Job #%d published: %s", job_id, remote_url)
 
     except Exception as exc:
         err = str(exc)[:500]
+        short_err = html.escape(_friendly_error(err))
         logger.exception("Job #%d failed", job_id)
         update_job(
             job_id,
@@ -239,8 +269,16 @@ def process_job(job: dict) -> None:
         )
         _send_or_edit_telegram(
             chat_id,
-            f"{header}\n❌ <b>Failed</b>\n<code>{html.escape(err[:280])}</code>\n\n🔁 Retry: <code>/retry {job_id}</code>",
+            f"{header}\n❌ <b>Upload Failed</b>\n\n<blockquote>{short_err}</blockquote>",
             msg_id,
+            reply_markup={
+                "inline_keyboard": [
+                    [
+                        {"text": "🔁 Retry", "callback_data": f"retry:{job_id}"},
+                        {"text": "🗂 Queue", "callback_data": "nav:queue"},
+                    ]
+                ]
+            },
         )
     finally:
         _cleanup_files(raw_path, out_path)

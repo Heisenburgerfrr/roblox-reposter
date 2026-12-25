@@ -346,6 +346,24 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await query.answer()
     data = query.data or ""
 
+    # One-tap Retry button on failed job cards
+    if data.startswith("retry:"):
+        raw_id = data.split(":", 1)[1]
+        if raw_id.isdigit():
+            job_id = int(raw_id)
+            ok = retry_job(job_id)
+            if ok:
+                await query.edit_message_text(
+                    f"<b>🔁 Job #{job_id} Re-queued</b>\n━━━━━━━━━━━━━━━━━━━━\n⏳ Starting again in a moment...",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await query.edit_message_text(
+                    f"⚠️ Job <b>#{job_id}</b> is already queued or cannot be retried.",
+                    parse_mode=ParseMode.HTML,
+                )
+        return
+
     # Dashboard navigation buttons
     if data.startswith("nav:"):
         action = data.split(":", 1)[1]
