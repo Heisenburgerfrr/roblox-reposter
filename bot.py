@@ -118,49 +118,43 @@ def _render_dashboard() -> str:
     count = len(accounts)
     ver = html.escape(_get_git_version())
     return (
-        "<b>🎮 Roblox Stories Uploader</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Paste any video link to publish it straight to your channels.\n\n"
-        f"• <b>Channels:</b> {count} connected\n"
-        f"• <b>Version:</b> <code>{ver}</code>\n"
-        "• <b>Status:</b> Online 24/7 on Azure"
+        "<b>🎮 Roblox Stories</b>\n"
+        "Send any TikTok, YouTube, or Instagram link to auto-post it.\n\n"
+        f"{count} channels connected · v<code>{ver}</code>"
     )
 
 
 def _render_accounts() -> str:
     accounts = load_accounts()
     if not accounts:
-        return "<b>📺 Connected Accounts</b>\n\nNo accounts configured in <code>accounts.yaml</code>."
+        return "<b>Connected Accounts</b>\n\nNo accounts configured yet."
 
-    lines = ["<b>📺 Connected Accounts</b>", "━━━━━━━━━━━━━━━━━━━━"]
-    for key, acc in accounts.items():
+    lines = ["<b>Connected Accounts</b>", ""]
+    for acc in accounts.values():
         icon = _platform_icon(acc.platform)
-        label = html.escape(acc.label)
         plat = html.escape(acc.platform.capitalize())
-        extra = f" · <i>{html.escape(acc.default_privacy)}</i>" if acc.platform == "youtube" else ""
-        lines.append(f"{icon} <b>{label}</b>\n    <code>{html.escape(key)}</code> · {plat}{extra}")
+        extra = f" ({html.escape(acc.default_privacy)})" if acc.platform == "youtube" else ""
+        lines.append(f"{icon} <b>{html.escape(acc.label)}</b> — {plat}{extra}")
     return "\n".join(lines)
 
 
 def _render_queue() -> str:
     jobs = list_recent_jobs(10)
     if not jobs:
-        return "<b>🗂 Recent Queue</b>\n\nQueue is empty. Send a video link to get started!"
+        return "<b>Recent Activity</b>\n\nNothing in queue yet."
 
-    lines = ["<b>🗂 Recent Queue</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    lines = ["<b>Recent Activity</b>", ""]
     for j in jobs:
         status = str(j.get("status", "unknown"))
         badge = STATUS_BADGES.get(status, "•")
-        jid = j["id"]
-        acct = html.escape(str(j.get("target_account", "")))
+        plat = html.escape(str(j.get("platform", "")).capitalize())
         detail = ""
         if status == "published" and j.get("remote_url"):
             url = html.escape(str(j["remote_url"]))
-            detail = f' · <a href="{url}">View Post</a>'
-        elif status == "failed" and j.get("error_message"):
-            err = html.escape(str(j["error_message"])[:65])
-            detail = f"\n    <i>{err}</i>"
-        lines.append(f"{badge} <b>#{jid}</b> · {acct} · <code>{html.escape(status)}</code>{detail}")
+            detail = f' · <a href="{url}">View</a>'
+        elif status == "failed":
+            detail = " · failed"
+        lines.append(f"{badge} {plat} · {html.escape(status)}{detail}")
     return "\n".join(lines)
 
 
@@ -303,36 +297,19 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     targets = list(accounts.values())
     chat_id = update.message.chat_id
-    display_url = html.escape(url if len(url) <= 85 else url[:82] + "...")
+    names = " · ".join(f"{_platform_icon(a.platform)} {html.escape(a.platform.capitalize())}" for a in targets)
 
-    # Send instant feedback card first so worker edits it live
     status_msg = await update.message.reply_text(
-        f"<b>🚀 Starting Auto-Post</b>\n"
-        f"<code>{display_url}</code>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "⏳ Queueing for " + ", ".join(html.escape(a.label) for a in targets) + "...",
+        f"⏳ <b>Starting...</b>\n{names}",
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
 
-    ids = enqueue_jobs_batch(
+    enqueue_jobs_batch(
         telegram_chat_id=chat_id,
         status_msg_id=status_msg.message_id,
         source_url=url,
         targets=[(acc.key, acc.platform) for acc in targets],
-    )
-    items = [
-        f"• {_platform_icon(acc.platform)} <b>#{jid}</b> — {html.escape(acc.label)}"
-        for jid, acc in zip(ids, targets)
-    ]
-    await status_msg.edit_text(
-        f"<b>🚀 Auto-Post Queued</b>\n"
-        f"<code>{display_url}</code>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        + "\n".join(items)
-        + "\n\n<i>⬇️ Starting now...</i>",
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
     )
 
 

@@ -99,7 +99,7 @@ def _send_or_edit_telegram(
                 json={**payload, "message_id": msg_id},
                 timeout=15,
             )
-            if resp.ok:
+            if resp.ok or "message is not modified" in resp.text.lower():
                 return
         _TG_SESSION.post(
             f"{base}/sendMessage",
@@ -153,15 +153,14 @@ def process_job(job: dict) -> None:
     raw_path: Path | None = None
     out_path: Path | None = None
     badge = _icon(account.platform)
-    label = html.escape(account.label)
-    header = f"<b>{badge} Job #{job_id} · {label}</b>\n━━━━━━━━━━━━━━━━━━━━"
+    plat_name = html.escape(account.platform.capitalize())
 
     try:
         # 1. Download
         logger.info("Job #%d: downloading %s", job_id, url)
         _send_or_edit_telegram(
             chat_id,
-            f"{header}\n⬇️ <b>Downloading video...</b>\n<code>{_render_bar(10)}</code> 10%",
+            f"⬇️ <b>Downloading</b> for {badge} {plat_name}...",
             msg_id,
         )
         raw_path, title, source_caption = download_video(url, TMP_DIR, job_id)
@@ -170,7 +169,7 @@ def process_job(job: dict) -> None:
         update_job(job_id, status="processing")
         _send_or_edit_telegram(
             chat_id,
-            f"{header}\n⚙️ <b>Processing video...</b>\n<code>{_render_bar(25)}</code> 25%",
+            f"⚙️ <b>Processing</b> for {badge} {plat_name}...",
             msg_id,
         )
         out_path = TMP_DIR / f"job_{job_id}_ready.mp4"
@@ -184,17 +183,16 @@ def process_job(job: dict) -> None:
             if pct >= 99 or (pct - last_reported_pct >= 20 and now - last_reported_ts >= 3.0):
                 last_reported_pct = pct
                 last_reported_ts = now
-                overall = 25 + int(pct * 0.55)
                 _send_or_edit_telegram(
                     chat_id,
-                    f"{header}\n⚙️ <b>Processing video...</b>\n<code>{_render_bar(overall)}</code> {overall}%",
+                    f"⚙️ <b>Processing</b> for {badge} {plat_name}... <b>{pct}%</b>",
                     msg_id,
                 )
 
         def _on_queue_wait(position: int) -> None:
             _send_or_edit_telegram(
                 chat_id,
-                f"{header}\n⏳ <b>Waiting in render queue (#{position})...</b>\n<code>{_render_bar(20)}</code> 20%",
+                f"⏳ <b>Waiting in queue</b> for {badge} {plat_name}...",
                 msg_id,
             )
 
@@ -221,7 +219,7 @@ def process_job(job: dict) -> None:
         update_job(job_id, status="uploading")
         _send_or_edit_telegram(
             chat_id,
-            f"{header}\n⬆️ <b>Uploading to {html.escape(account.platform.capitalize())}...</b>\n<code>{_render_bar(85)}</code> 85%",
+            f"⬆️ <b>Uploading</b> to {badge} {plat_name}...",
             msg_id,
         )
 
@@ -246,13 +244,12 @@ def process_job(job: dict) -> None:
             remote_url=remote_url,
             error_message="",
         )
-        safe_url = html.escape(remote_url)
         _send_or_edit_telegram(
             chat_id,
-            f"{header}\n✅ <b>Published!</b>\n<code>{_render_bar(100)}</code> 100%",
+            f"✅ <b>Posted to {plat_name}!</b>",
             msg_id,
             reply_markup={
-                "inline_keyboard": [[{"text": "🔗 View Post", "url": remote_url}]]
+                "inline_keyboard": [[{"text": "View Post", "url": remote_url}]]
             },
         )
         logger.info("Job #%d published: %s", job_id, remote_url)
@@ -269,15 +266,10 @@ def process_job(job: dict) -> None:
         )
         _send_or_edit_telegram(
             chat_id,
-            f"{header}\n❌ <b>Upload Failed</b>\n\n<blockquote>{short_err}</blockquote>",
+            f"❌ <b>Could not post to {plat_name}</b>\n{short_err}",
             msg_id,
             reply_markup={
-                "inline_keyboard": [
-                    [
-                        {"text": "🔁 Retry", "callback_data": f"retry:{job_id}"},
-                        {"text": "🗂 Queue", "callback_data": "nav:queue"},
-                    ]
-                ]
+                "inline_keyboard": [[{"text": "🔁 Retry", "callback_data": f"retry:{job_id}"}]]
             },
         )
     finally:
