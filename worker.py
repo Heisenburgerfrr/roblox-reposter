@@ -32,18 +32,27 @@ logging.basicConfig(
 )
 logger = logging.getLogger("roblox-worker")
 
-POLL_INTERVAL_SEC = 5
+POLL_INTERVAL_SEC = 0.5
 _render_queue = RenderQueue(max_concurrent_renders=MAX_CONCURRENT_RENDERS)
+_TG_SESSION = requests.Session()
+_BOT_TOKEN_CACHE: str | None = None
+
+
+def _get_bot_token() -> str:
+    global _BOT_TOKEN_CACHE
+    if _BOT_TOKEN_CACHE is None:
+        _BOT_TOKEN_CACHE = get_secret("TELEGRAM_BOT_TOKEN")
+    return _BOT_TOKEN_CACHE
 
 
 def _send_or_edit_telegram(chat_id: int, text: str, msg_id: int | None = None) -> None:
-    token = get_secret("TELEGRAM_BOT_TOKEN")
+    token = _get_bot_token()
     if not token:
         return
     base = f"https://api.telegram.org/bot{token}"
     try:
         if msg_id:
-            resp = requests.post(
+            resp = _TG_SESSION.post(
                 f"{base}/editMessageText",
                 json={
                     "chat_id": chat_id,
@@ -55,7 +64,7 @@ def _send_or_edit_telegram(chat_id: int, text: str, msg_id: int | None = None) -
             )
             if resp.ok:
                 return
-        requests.post(
+        _TG_SESSION.post(
             f"{base}/sendMessage",
             json={
                 "chat_id": chat_id,

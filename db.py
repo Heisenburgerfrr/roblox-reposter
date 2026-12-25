@@ -19,7 +19,6 @@ def get_conn() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         yield conn
         conn.commit()
@@ -29,6 +28,8 @@ def get_conn() -> Iterator[sqlite3.Connection]:
 
 def init_db() -> None:
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS jobs (
@@ -51,6 +52,40 @@ def init_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);"
         )
+
+
+def enqueue_jobs_batch(
+    *,
+    telegram_chat_id: int,
+    status_msg_id: int | None,
+    source_url: str,
+    targets: list[tuple[str, str]],
+) -> list[int]:
+    """Insert one or more jobs in a single SQLite transaction."""
+    now = _now_iso()
+    job_ids: list[int] = []
+    with get_conn() as conn:
+        for target_account, platform in targets:
+            cur = conn.execute(
+                """
+                INSERT INTO jobs (
+                    telegram_chat_id, status_msg_id, source_url,
+                    target_account, platform, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    telegram_chat_id,
+                    status_msg_id,
+                    source_url,
+                    target_account,
+                    platform,
+                    now,
+                    now,
+                ),
+            )
+            job_ids.append(int(cur.lastrowid))
+    return job_ids
 
 
 def enqueue_job(

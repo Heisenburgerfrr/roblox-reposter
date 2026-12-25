@@ -19,7 +19,7 @@ from telegram.ext import (
 )
 
 from config import BASE_DIR, get_allowed_user_ids, get_secret, load_accounts
-from db import cancel_job, enqueue_job, init_db, list_recent_jobs, retry_job
+from db import cancel_job, enqueue_jobs_batch, init_db, list_recent_jobs, retry_job
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,6 +31,7 @@ URL_RE = re.compile(r"https?://\S+")
 
 # Short-lived map of callback token -> URL (avoids Telegram's 64-byte callback_data limit)
 PENDING_URLS: dict[str, str] = {}
+_GIT_VERSION_CACHE: str | None = None
 
 
 def _is_allowed(update: Update) -> bool:
@@ -42,6 +43,9 @@ def _is_allowed(update: Update) -> bool:
 
 
 def _get_git_version() -> str:
+    global _GIT_VERSION_CACHE
+    if _GIT_VERSION_CACHE is not None:
+        return _GIT_VERSION_CACHE
     try:
         out = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -49,9 +53,10 @@ def _get_git_version() -> str:
             text=True,
             timeout=5,
         )
-        return out.strip()
+        _GIT_VERSION_CACHE = out.strip()
     except Exception:
-        return "unknown"
+        _GIT_VERSION_CACHE = "unknown"
+    return _GIT_VERSION_CACHE
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -232,16 +237,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     chat_id = query.message.chat_id if query.message else update.effective_user.id
     msg_id = query.message.message_id if query.message else None
 
-    job_ids: list[str] = []
-    for acc in targets:
-        jid = enqueue_job(
-            telegram_chat_id=chat_id,
-            status_msg_id=msg_id,
-            source_url=url,
-            target_account=acc.key,
-            platform=acc.platform,
-        )
-        job_ids.append(f"#{jid} ({acc.label})")
+    ids = enqueue_jobs_batch(
+        telegram_chat_id=chat_id,
+        status_msg_id=msg_id,
+        source_url=url,
+        targets=[(acc.key, acc.platform) for acc in targets],
+    )
+    job_ids = [f"#{jid} ({acc.label})" for jid, acc in zip(ids, targets)]
 
     await query.edit_message_text("Queued: " + ", ".join(job_ids))
 
@@ -256,7 +258,16 @@ def main() -> None:
     if not allowed:
         logger.warning("ALLOWED_TELEGRAM_USER_IDS is empty; bot will ignore all users.")
 
-    app = Application.builder().token(bot_token).build()
+    # Warm caches before polling starts
+    load_accounts()
+    _get_git_version()
+
+    app = (
+        Application.builder()
+        .token(bot_token)
+        .concurrent_updates(True)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("accounts", cmd_accounts))
     app.add_handler(CommandHandler("queue", cmd_queue))
@@ -268,7 +279,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
 
     logger.info("Bot started (commit %s)", _get_git_version())
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, poll_interval=0.0, timeout=30)
 
 
 if __name__ == "__main__":

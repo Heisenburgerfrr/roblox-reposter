@@ -80,13 +80,22 @@ def get_secret(name: str, default: str = "") -> str:
     return default
 
 
+_accounts_cache: dict[str, AccountConfig] | None = None
+_accounts_mtime: float = -1.0
+_allowed_users_cache: set[int] | None = None
+
+
 def get_allowed_user_ids() -> set[int]:
+    global _allowed_users_cache
+    if _allowed_users_cache is not None:
+        return _allowed_users_cache
     raw = get_secret("ALLOWED_TELEGRAM_USER_IDS", "")
     ids: set[int] = set()
     for part in raw.split(","):
         part = part.strip()
         if part.isdigit():
             ids.add(int(part))
+    _allowed_users_cache = ids
     return ids
 
 
@@ -107,8 +116,14 @@ class AccountConfig:
 
 
 def load_accounts() -> dict[str, AccountConfig]:
+    """Load accounts.yaml with mtime-based in-memory caching for instant lookups."""
+    global _accounts_cache, _accounts_mtime
     if not ACCOUNTS_PATH.exists():
         return {}
+    mtime = ACCOUNTS_PATH.stat().st_mtime
+    if _accounts_cache is not None and mtime == _accounts_mtime:
+        return _accounts_cache
+
     with ACCOUNTS_PATH.open("r", encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
 
@@ -128,4 +143,6 @@ def load_accounts() -> dict[str, AccountConfig]:
             category_id=str(raw.get("category_id", "20")),
             made_for_kids=bool(raw.get("made_for_kids", False)),
         )
+    _accounts_cache = accounts
+    _accounts_mtime = mtime
     return accounts
