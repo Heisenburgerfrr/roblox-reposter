@@ -65,7 +65,12 @@ def _load_credentials(account: AccountConfig) -> Credentials:
     raise RuntimeError(f"No YouTube credentials configured for account '{account.key}'.")
 
 
-def publish_short(account: AccountConfig, video_path: Path, title: str) -> tuple[str, str]:
+def publish_short(
+    account: AccountConfig,
+    video_path: Path,
+    title: str,
+    description: str = "",
+) -> tuple[str, str]:
     """
     Upload a Short via YouTube Data API v3 (4 MB chunks for low RAM usage).
     Returns (video_id, shorts_url).
@@ -74,11 +79,12 @@ def publish_short(account: AccountConfig, video_path: Path, title: str) -> tuple
     youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
 
     safe_title = (title or "Roblox Short").strip()[:100]
+    safe_desc = (description or "").strip()[:5000]
 
     body = {
         "snippet": {
             "title": safe_title,
-            "description": "",
+            "description": safe_desc,
             "categoryId": account.category_id,
         },
         "status": {

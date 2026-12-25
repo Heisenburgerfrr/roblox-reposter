@@ -4,6 +4,7 @@ accounts:
     platform: instagram
     ig_user_id_env: "IG_USER_ID_ROBLOX"
     access_token_env: "IG_TOKEN_ROBLOX"
+    default_hashtags: "#roblox #robloxstories #reels #robloxreels #gaming"
 
   yt_roblox:
     label: "Roblox YT"
@@ -17,3 +18,4 @@ accounts:
     default_privacy: "public"
     category_id: "20"             # Gaming
     made_for_kids: false
+    default_hashtags: "#roblox #robloxstories #shorts #robloxshorts #gaming"

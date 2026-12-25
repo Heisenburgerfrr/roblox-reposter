@@ -113,6 +113,7 @@ class AccountConfig:
     default_privacy: str = "public"
     category_id: str = "20"
     made_for_kids: bool = False
+    default_hashtags: str = ""
 
 
 def load_accounts() -> dict[str, AccountConfig]:
@@ -142,6 +143,7 @@ def load_accounts() -> dict[str, AccountConfig]:
             default_privacy=str(raw.get("default_privacy", "public")),
             category_id=str(raw.get("category_id", "20")),
             made_for_kids=bool(raw.get("made_for_kids", False)),
+            default_hashtags=str(raw.get("default_hashtags", "")),
         )
     _accounts_cache = accounts
     _accounts_mtime = mtime

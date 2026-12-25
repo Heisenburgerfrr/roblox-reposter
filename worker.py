@@ -93,6 +93,22 @@ def _cleanup_files(*paths: Path | None) -> None:
                 logger.warning("Failed to delete %s: %s", p, exc)
 
 
+def _build_caption(base_caption: str, default_hashtags: str, max_len: int) -> str:
+    """Append platform hashtags that aren't already present in the source caption."""
+    base = (base_caption or "").strip()
+    existing_lower = base.lower()
+    extra = [
+        tag for tag in default_hashtags.split()
+        if tag.startswith("#") and tag.lower() not in existing_lower
+    ]
+    if extra:
+        tag_line = " ".join(extra)
+        combined = f"{base}\n\n{tag_line}" if base else tag_line
+    else:
+        combined = base
+    return combined[:max_len]
+
+
 def process_job(job: dict) -> None:
     job_id = int(job["id"])
     chat_id = int(job["telegram_chat_id"])
@@ -122,7 +138,7 @@ def process_job(job: dict) -> None:
             f"{header}\n⬇️ <b>Downloading video...</b>\n<code>{_render_bar(10)}</code> 10%",
             msg_id,
         )
-        raw_path, title = download_video(url, TMP_DIR, job_id)
+        raw_path, title, source_caption = download_video(url, TMP_DIR, job_id)
 
         # 2. Re-render with FFmpeg processor
         update_job(job_id, status="processing")
@@ -184,9 +200,16 @@ def process_job(job: dict) -> None:
         )
 
         if account.platform == "instagram":
-            remote_id, remote_url = publish_reel(account, out_path, caption="")
+            ig_caption = _build_caption(source_caption, account.default_hashtags, max_len=2200)
+            remote_id, remote_url = publish_reel(account, out_path, caption=ig_caption)
         elif account.platform == "youtube":
-            remote_id, remote_url = publish_short(account, out_path, title=title)
+            yt_desc = _build_caption(source_caption, account.default_hashtags, max_len=5000)
+            yt_title = title
+            if "#shorts" not in yt_title.lower() and len(yt_title) <= 92:
+                yt_title = f"{yt_title} #shorts"
+            remote_id, remote_url = publish_short(
+                account, out_path, title=yt_title, description=yt_desc
+            )
         else:
             raise ValueError(f"Unsupported platform: {account.platform}")
 

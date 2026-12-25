@@ -28,7 +28,7 @@ def _is_tiktok_url(url: str) -> bool:
     return "tiktok.com" in u or "vm.tiktok.com" in u or "vt.tiktok.com" in u
 
 
-def _download_tiktok_tikwm(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str]:
+def _download_tiktok_tikwm(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str, str]:
     """Fallback TikTok downloader via tikwm.com API when yt-dlp hits anti-bot blocks."""
     logger.info("Job #%d: falling back to tikwm API for TikTok URL", job_id)
     resp = requests.post(
@@ -47,7 +47,9 @@ def _download_tiktok_tikwm(url: str, dest_dir: Path, job_id: int) -> tuple[Path,
     if not media_url:
         raise RuntimeError("tikwm API returned no downloadable video URL.")
 
-    title = str(data.get("title") or "Roblox Short").strip()
+    raw_title = str(data.get("title") or "Roblox Short").strip()
+    title = raw_title
+    caption = raw_title
     out_path = dest_dir / f"job_{job_id}_raw.mp4"
 
     with requests.get(media_url, headers=DEFAULT_HEADERS, stream=True, timeout=60) as dl:
@@ -59,11 +61,13 @@ def _download_tiktok_tikwm(url: str, dest_dir: Path, job_id: int) -> tuple[Path,
 
     if not out_path.exists() or out_path.stat().st_size == 0:
         raise RuntimeError("tikwm downloaded an empty file.")
-    return out_path, title
+    return out_path, title, caption
 
 
-def download_video(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str]:
-    """Download video from YouTube, Instagram, or TikTok (capped at 1080p)."""
+def download_video(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str, str]:
+    """Download video from YouTube, Instagram, or TikTok (capped at 1080p).
+    Returns (file_path, title, caption).
+    """
     dest_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(dest_dir / f"job_{job_id}_raw.%(ext)s")
 
@@ -90,17 +94,18 @@ def download_video(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str]:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
             title = str(info.get("title") or "Roblox Short").strip()
+            caption = str(info.get("description") or title).strip()
             filename = Path(ydl.prepare_filename(info))
             mp4_path = filename.with_suffix(".mp4")
             if mp4_path.exists():
-                return mp4_path, title
+                return mp4_path, title, caption
             if filename.exists():
-                return filename, title
+                return filename, title, caption
 
         matches = list(dest_dir.glob(f"job_{job_id}_raw.*"))
         if not matches:
             raise FileNotFoundError(f"Download completed but no file found for job {job_id}")
-        return matches[0], title
+        return matches[0], title, caption
     except Exception as ydl_exc:
         if _is_tiktok_url(url):
             logger.warning("yt-dlp failed for TikTok (%s); trying tikwm fallback.", ydl_exc)
