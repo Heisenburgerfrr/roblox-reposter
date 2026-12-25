@@ -1,0 +1,19 @@
+accounts:
+  ig_roblox:
+    label: "Roblox IG"
+    platform: instagram
+    ig_user_id_env: "IG_USER_ID_ROBLOX"
+    access_token_env: "IG_TOKEN_ROBLOX"
+
+  yt_roblox:
+    label: "Roblox YT"
+    platform: youtube
+    # Option 1 (OAuth 2.0 Playground — just paste into .env):
+    client_id_env: "YT_CLIENT_ID_ROBLOX"
+    client_secret_env: "YT_CLIENT_SECRET_ROBLOX"
+    refresh_token_env: "YT_REFRESH_TOKEN_ROBLOX"
+    # Option 2 (fallback token JSON file from scripts/yt_auth.py):
+    token_file: "secrets/yt_roblox.json"
+    default_privacy: "unlisted"   # change to "public" after first test
+    category_id: "20"             # Gaming
+    made_for_kids: false

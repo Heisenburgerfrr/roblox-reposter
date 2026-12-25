@@ -1,0 +1,11 @@
+python-telegram-bot>=21.0,<22.0
+PyYAML>=6.0.1
+python-dotenv>=1.0.1
+requests>=2.31.0
+yt-dlp>=2024.10.0
+azure-storage-blob>=12.22.0
+azure-identity>=1.17.1
+azure-keyvault-secrets>=4.8.0
+google-api-python-client>=2.140.0
+google-auth-oauthlib>=1.2.1
+google-auth-httplib2>=0.2.0

@@ -1,0 +1,17 @@
+[Unit]
+Description=Roblox Stories Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=azureuser
+WorkingDirectory=/home/azureuser/roblox-reposter
+ExecStart=/home/azureuser/roblox-reposter/venv/bin/python3 /home/azureuser/roblox-reposter/bot.py
+Restart=always
+RestartSec=5
+MemoryMax=180M
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

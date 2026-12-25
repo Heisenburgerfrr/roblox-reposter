@@ -1,0 +1,10 @@
+.env
+secrets/
+jobs.db
+jobs.db-wal
+jobs.db-shm
+tmp/
+venv/
+__pycache__/
+*.pyc
+*.log
