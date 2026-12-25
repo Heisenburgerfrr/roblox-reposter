@@ -203,7 +203,7 @@ async def _verify_video_processor() -> None:
             f"dur1={res1.duration:.3f}s, dur2={res2.duration:.3f}s)"
         )
 
-        # 5. Video without audio stream
+        # 5. Video without audio stream + exact 1080x1920 9:16 vertical crop
         no_audio_info = get_video_info(src_no_audio)
         assert no_audio_info is not None and no_audio_info["has_audio"] is False
         res_na = await process_video(
@@ -211,20 +211,39 @@ async def _verify_video_processor() -> None:
             out_no_audio,
             job_id="verify-no-audio",
             preset="subtle",
-            ffmpeg_preset="medium",
+            ffmpeg_preset="superfast",
+            vertical_9_16=True,
+            update_db=False,
+            delete_input=False,
+        )
+        assert res_na.file_path.exists() and res_na.file_size > 0
+        assert res_na.width == 1080 and res_na.height == 1920, (
+            f"Expected exact 1080x1920, got {res_na.width}x{res_na.height}"
+        )
+        print(
+            f"PASS: No-audio + exact 9:16 vertical verified "
+            f"({res_na.width}x{res_na.height}, dur={res_na.duration:.3f}s)"
+        )
+
+        # 6. Fast stream-copy (-c copy) remux path on already-compatible 1080x1920 H.264 clip
+        out_copy = tmp_dir / "out_copy.mp4"
+        res_copy = await process_video(
+            out_no_audio,
+            out_copy,
+            job_id="verify-stream-copy",
+            stream_copy="auto",
             vertical_9_16=True,
             update_db=False,
             delete_input=True,
         )
-        assert not src_no_audio.exists(), "Expected delete_input=True to remove temp input"
-        assert res_na.file_path.exists() and res_na.file_size > 0
-        assert res_na.width % 2 == 0 and res_na.height % 2 == 0
-        assert res_na.width >= 1080 and res_na.height >= 1920, (
-            f"Expected 9:16 micro-zoomed >= 1080x1920, got {res_na.width}x{res_na.height}"
-        )
+        assert not out_no_audio.exists(), "Expected delete_input=True to remove temp input"
+        assert res_copy.file_path.exists() and res_copy.width == 1080 and res_copy.height == 1920
+        probe_copy = _probe_raw(out_copy)
+        copy_tags = {k.lower(): v for k, v in (probe_copy.get("format", {}).get("tags") or {}).items()}
+        assert copy_tags.get("comment") == "Rendered in Adobe Premiere Pro CC", copy_tags
         print(
-            f"PASS: No-audio + 9:16 vertical + delete_input verified "
-            f"({res_na.width}x{res_na.height}, dur={res_na.duration:.3f}s)"
+            f"PASS: Stream-copy auto remux + delete_input verified "
+            f"({res_copy.width}x{res_copy.height}, size={res_copy.file_size})"
         )
 
 

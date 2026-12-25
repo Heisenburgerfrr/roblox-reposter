@@ -11,8 +11,15 @@ from pathlib import Path
 import requests
 
 from config import (
+    FFMPEG_AUDIO_BITRATE,
+    FFMPEG_CRF,
+    FFMPEG_ENABLE_NOISE,
+    FFMPEG_MAX_FPS,
     FFMPEG_PRESET,
+    FFMPEG_STREAM_COPY,
+    FFMPEG_THREADS,
     FFMPEG_TIMEOUT,
+    FFMPEG_X264_PARAMS,
     MAX_CONCURRENT_RENDERS,
     TMP_DIR,
     VIDEO_FILTER_PRESET,
@@ -20,7 +27,7 @@ from config import (
     get_secret,
     load_accounts,
 )
-from db import claim_next_job_group, init_db, update_job
+from db import claim_next_job_group, init_db, is_job_cancelled, update_job
 from processor import download_video
 from publishers.instagram import publish_reel
 from publishers.youtube import publish_short
@@ -204,6 +211,13 @@ def process_job(job: dict) -> None:
                 queue=_render_queue,
                 preset=VIDEO_FILTER_PRESET,
                 ffmpeg_preset=FFMPEG_PRESET,
+                crf=FFMPEG_CRF,
+                audio_bitrate=FFMPEG_AUDIO_BITRATE,
+                threads=FFMPEG_THREADS,
+                x264_params=FFMPEG_X264_PARAMS,
+                max_fps=FFMPEG_MAX_FPS,
+                enable_noise=FFMPEG_ENABLE_NOISE,
+                stream_copy=FFMPEG_STREAM_COPY,
                 vertical_9_16=VIDEO_VERTICAL_9_16,
                 timeout=FFMPEG_TIMEOUT,
                 on_progress=_on_progress,
@@ -306,6 +320,14 @@ def process_job_group(jobs: list[dict]) -> None:
     names = " · ".join(
         f"{_icon(a.platform)} {html.escape(a.platform.capitalize())}" for _, a in targets
     )
+    ids_csv = ",".join(str(int(j["id"])) for j, _ in targets)
+    cancel_kb = {
+        "inline_keyboard": [[{"text": "🛑 Cancel", "callback_data": f"cancelgroup:{ids_csv}"}]]
+    }
+
+    def _any_cancelled() -> bool:
+        return any(is_job_cancelled(int(j["id"])) for j, _ in targets)
+
     raw_path: Path | None = None
     out_path: Path | None = None
 
@@ -316,8 +338,14 @@ def process_job_group(jobs: list[dict]) -> None:
             chat_id,
             f"⬇️ <b>Downloading</b>\n{names}",
             msg_id,
+            reply_markup=cancel_kb,
         )
         raw_path, title, source_caption = download_video(url, TMP_DIR, lead_id)
+
+        if _any_cancelled():
+            _send_or_edit_telegram(chat_id, "🚫 <b>Cancelled.</b>", msg_id)
+            _cleanup_files(raw_path, out_path)
+            return
 
         # 2. Process ONCE
         for j, _ in targets:
@@ -326,6 +354,7 @@ def process_job_group(jobs: list[dict]) -> None:
             chat_id,
             f"⚙️ <b>Processing video...</b>\n{names}",
             msg_id,
+            reply_markup=cancel_kb,
         )
         out_path = TMP_DIR / f"job_{lead_id}_ready.mp4"
 
@@ -334,6 +363,8 @@ def process_job_group(jobs: list[dict]) -> None:
 
         def _on_progress(pct: int) -> None:
             nonlocal last_reported_pct, last_reported_ts
+            if _any_cancelled():
+                return
             now = time.monotonic()
             if pct >= 99 or (pct - last_reported_pct >= 20 and now - last_reported_ts >= 3.0):
                 last_reported_pct = pct
@@ -342,13 +373,17 @@ def process_job_group(jobs: list[dict]) -> None:
                     chat_id,
                     f"⚙️ <b>Processing video... {pct}%</b>\n{names}",
                     msg_id,
+                    reply_markup=cancel_kb,
                 )
 
         def _on_queue_wait(position: int) -> None:
+            if _any_cancelled():
+                return
             _send_or_edit_telegram(
                 chat_id,
                 f"⏳ <b>Waiting in queue...</b>\n{names}",
                 msg_id,
+                reply_markup=cancel_kb,
             )
 
         render_result = asyncio.run(
@@ -369,6 +404,11 @@ def process_job_group(jobs: list[dict]) -> None:
         )
         out_path = render_result.file_path
         raw_path = None
+
+        if _any_cancelled():
+            _send_or_edit_telegram(chat_id, "🚫 <b>Cancelled.</b>", msg_id)
+            _cleanup_files(raw_path, out_path)
+            return
 
     except Exception as exc:
         err = str(exc)[:500]
@@ -397,11 +437,15 @@ def process_job_group(jobs: list[dict]) -> None:
             jid = int(j["id"])
             plat = account.platform.capitalize()
             icon = _icon(account.platform)
+            if is_job_cancelled(jid):
+                lines.append(f"🚫 {icon} <b>{html.escape(plat)}</b> — Cancelled")
+                continue
             update_job(jid, status="uploading")
             _send_or_edit_telegram(
                 chat_id,
                 f"⬆️ <b>Uploading to {icon} {html.escape(plat)}</b> ({idx}/{len(targets)})...",
                 msg_id,
+                reply_markup=cancel_kb,
             )
             try:
                 if account.platform == "instagram":

@@ -27,7 +27,15 @@ from telegram.ext import (
 )
 
 from config import BASE_DIR, get_allowed_user_ids, get_secret, load_accounts
-from db import cancel_job, enqueue_jobs_batch, init_db, list_recent_jobs, retry_job
+from db import (
+    cancel_all_active_jobs,
+    cancel_job,
+    cancel_jobs_by_ids,
+    enqueue_jobs_batch,
+    init_db,
+    list_recent_jobs,
+    retry_job,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,7 +54,8 @@ BOT_COMMANDS = [
     BotCommand("accounts", "View connected IG & YT channels"),
     BotCommand("queue", "Show recent upload jobs"),
     BotCommand("retry", "Retry a failed job (/retry <id>)"),
-    BotCommand("cancel", "Cancel a pending job (/cancel <id>)"),
+    BotCommand("cancel", "Cancel a job (/cancel <id>)"),
+    BotCommand("cancelall", "Cancel all active/pending jobs"),
     BotCommand("version", "Check deployed version"),
     BotCommand("update", "Pull latest update & restart"),
 ]
@@ -229,13 +238,31 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     if not context.args or not context.args[0].isdigit():
         await update.message.reply_text(
-            "Usage: <code>/cancel &lt;job_id&gt;</code>", parse_mode=ParseMode.HTML
+            "Usage: <code>/cancel &lt;job_id&gt;</code>\nOr use /cancelall to stop everything.",
+            parse_mode=ParseMode.HTML,
         )
         return
     job_id = int(context.args[0])
     ok = cancel_job(job_id)
-    text = f"🚫 Job <b>#{job_id}</b> cancelled." if ok else f"⚠️ Job <b>#{job_id}</b> cannot be cancelled."
+    text = (
+        f"🚫 Cancelled job <b>#{job_id}</b>."
+        if ok
+        else f"⚠️ Job <b>#{job_id}</b> is already finished or cancelled."
+    )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+async def cmd_cancelall(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_allowed(update) or not update.message:
+        return
+    count = cancel_all_active_jobs()
+    if count:
+        await update.message.reply_text(
+            f"🚫 Cancelled <b>{count}</b> active/pending job(s).",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await update.message.reply_text("No active or pending jobs to cancel.")
 
 
 async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -322,6 +349,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     await query.answer()
     data = query.data or ""
+
+    # One-tap Cancel button on active/pending job cards
+    if data.startswith("cancelgroup:"):
+        raw_ids = data.split(":", 1)[1]
+        ids = [int(x) for x in raw_ids.split(",") if x.strip().isdigit()]
+        count = cancel_jobs_by_ids(ids)
+        if count:
+            await query.edit_message_text("🚫 <b>Cancelled.</b>", parse_mode=ParseMode.HTML)
+        else:
+            await query.edit_message_text(
+                "Already finished or cancelled.", parse_mode=ParseMode.HTML
+            )
+        return
 
     # One-tap Retry button on failed job cards
     if data.startswith("retry:"):
@@ -459,6 +499,7 @@ def main() -> None:
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("retry", cmd_retry))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("cancelall", cmd_cancelall))
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CommandHandler("update", cmd_update))
     app.add_handler(CallbackQueryHandler(handle_callback))

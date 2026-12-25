@@ -19,9 +19,21 @@ ACCOUNTS_PATH = BASE_DIR / "accounts.yaml"
 
 load_dotenv(BASE_DIR / ".env")
 
-# Video processing defaults (configurable via .env)
-VIDEO_FILTER_PRESET = os.getenv("VIDEO_FILTER_PRESET", "balanced").strip().lower() or "balanced"
-FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "slow").strip() or "slow"
+# Video processing defaults (tuned for Azure Standard B2ats v2: 2 vCPU, 836 MiB RAM)
+VIDEO_FILTER_PRESET = os.getenv("VIDEO_FILTER_PRESET", "subtle").strip().lower() or "subtle"
+FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "superfast").strip() or "superfast"
+FFMPEG_CRF = int(os.getenv("FFMPEG_CRF", "23"))
+FFMPEG_AUDIO_BITRATE = os.getenv("FFMPEG_AUDIO_BITRATE", "128k").strip() or "128k"
+FFMPEG_THREADS = max(0, int(os.getenv("FFMPEG_THREADS", "1")))
+FFMPEG_MAX_FPS = max(0, int(os.getenv("FFMPEG_MAX_FPS", "30")))
+FFMPEG_ENABLE_NOISE = os.getenv("FFMPEG_ENABLE_NOISE", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+FFMPEG_X264_PARAMS = os.getenv("FFMPEG_X264_PARAMS", "rc-lookahead=10:ref=1:bframes=0").strip()
+FFMPEG_STREAM_COPY = os.getenv("FFMPEG_STREAM_COPY", "never").strip().lower() or "never"
 FFMPEG_TIMEOUT = int(os.getenv("FFMPEG_TIMEOUT", "300"))
 MAX_CONCURRENT_RENDERS = max(1, int(os.getenv("MAX_CONCURRENT_RENDERS", "1")))
 VIDEO_VERTICAL_9_16 = os.getenv("VIDEO_VERTICAL_9_16", "true").strip().lower() in {

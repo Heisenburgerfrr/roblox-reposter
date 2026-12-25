@@ -241,13 +241,56 @@ def retry_job(job_id: int) -> bool:
 
 
 def cancel_job(job_id: int) -> bool:
+    """Cancel a pending OR currently running job."""
     with get_conn() as conn:
         cur = conn.execute(
             """
             UPDATE jobs
             SET status = 'cancelled', updated_at = ?
-            WHERE id = ? AND status = 'pending'
+            WHERE id = ? AND status IN ('pending', 'downloading', 'processing', 'uploading')
             """,
             (_now_iso(), job_id),
         )
         return cur.rowcount > 0
+
+
+def cancel_jobs_by_ids(job_ids: list[int]) -> int:
+    """Cancel multiple pending/running jobs in one transaction."""
+    if not job_ids:
+        return 0
+    placeholders = ",".join("?" for _ in job_ids)
+    with get_conn() as conn:
+        cur = conn.execute(
+            f"""
+            UPDATE jobs
+            SET status = 'cancelled', updated_at = ?
+            WHERE id IN ({placeholders})
+              AND status IN ('pending', 'downloading', 'processing', 'uploading')
+            """,
+            [_now_iso(), *job_ids],
+        )
+        return cur.rowcount
+
+
+def cancel_all_active_jobs() -> int:
+    """Cancel all pending and currently running jobs."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'cancelled', updated_at = ?
+            WHERE status IN ('pending', 'downloading', 'processing', 'uploading')
+            """,
+            (_now_iso(),),
+        )
+        return cur.rowcount
+
+
+def is_job_cancelled(job_id: int) -> bool:
+    """Fast primary-key check for cooperative cancellation in the worker."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT status FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        return bool(row and row["status"] == "cancelled")

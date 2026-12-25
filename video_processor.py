@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,9 +19,26 @@ from render_queue import QueueWaitCallback, RenderQueue, default_render_queue
 
 logger = logging.getLogger(__name__)
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 VALID_PRESETS = ("subtle", "balanced", "aggressive")
-DEFAULT_FILTER_PRESET = os.getenv("VIDEO_FILTER_PRESET", "balanced").strip().lower() or "balanced"
-DEFAULT_FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "slow").strip() or "slow"
+VALID_STREAM_COPY_MODES = ("never", "auto", "always")
+
+DEFAULT_FILTER_PRESET = os.getenv("VIDEO_FILTER_PRESET", "subtle").strip().lower() or "subtle"
+DEFAULT_FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "superfast").strip() or "superfast"
+DEFAULT_CRF = int(os.getenv("FFMPEG_CRF", "23"))
+DEFAULT_AUDIO_BITRATE = os.getenv("FFMPEG_AUDIO_BITRATE", "128k").strip() or "128k"
+DEFAULT_THREADS = max(0, int(os.getenv("FFMPEG_THREADS", "1")))
+DEFAULT_MAX_FPS = max(0, int(os.getenv("FFMPEG_MAX_FPS", "30")))
+DEFAULT_ENABLE_NOISE = _env_bool("FFMPEG_ENABLE_NOISE", False)
+DEFAULT_X264_PARAMS = os.getenv("FFMPEG_X264_PARAMS", "rc-lookahead=10:ref=1:bframes=0").strip()
+DEFAULT_STREAM_COPY = os.getenv("FFMPEG_STREAM_COPY", "never").strip().lower() or "never"
 DEFAULT_TIMEOUT_SEC = int(os.getenv("FFMPEG_TIMEOUT", "300"))
 
 ProgressCallback = Callable[[int], Any | Awaitable[Any]]
@@ -125,7 +143,26 @@ def get_video_info(video_path: str | Path) -> dict[str, Any] | None:
         logger.error("No video stream found in %s", path)
         return None
 
-    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    has_audio = audio_stream is not None
+    acodec = str(audio_stream.get("codec_name") or "") if audio_stream else ""
+    pix_fmt = str(video_stream.get("pix_fmt") or "")
+
+    fps = 0.0
+    raw_fps = str(video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate") or "")
+    if "/" in raw_fps:
+        num_s, den_s = raw_fps.split("/", 1)
+        try:
+            num, den = float(num_s), float(den_s)
+            if den > 0:
+                fps = num / den
+        except ValueError:
+            fps = 0.0
+    elif raw_fps:
+        try:
+            fps = float(raw_fps)
+        except ValueError:
+            fps = 0.0
 
     raw_duration = fmt.get("duration") or video_stream.get("duration") or 0.0
     try:
@@ -158,36 +195,88 @@ def get_video_info(video_path: str | Path) -> dict[str, Any] | None:
         "vcodec": vcodec,
         "size": size,
         "has_audio": has_audio,
+        "acodec": acodec,
+        "pix_fmt": pix_fmt,
+        "fps": round(fps, 3),
     }
+
+
+def is_stream_copy_compatible(
+    info: dict[str, Any],
+    *,
+    vertical_9_16: bool = False,
+) -> bool:
+    """Return True if ``info`` can be remuxed with ``-c copy`` without re-encoding."""
+    width = int(info.get("width") or 0)
+    height = int(info.get("height") or 0)
+    if width <= 0 or height <= 0 or width % 2 != 0 or height % 2 != 0:
+        return False
+    if info.get("vcodec") != "h264":
+        return False
+    if info.get("pix_fmt") != "yuv420p":
+        return False
+    if info.get("has_audio") and info.get("acodec") != "aac":
+        return False
+    if vertical_9_16:
+        return width == 1080 and height == 1920
+    return width <= 1080 and height <= 1920
 
 
 def build_video_filter(
     params: RenderParams,
-    preset: str = "balanced",
+    preset: str = "subtle",
     *,
     vertical_9_16: bool = False,
+    src_width: int | None = None,
+    src_height: int | None = None,
+    src_fps: float = 0.0,
+    max_fps: int = DEFAULT_MAX_FPS,
+    enable_noise: bool = DEFAULT_ENABLE_NOISE,
 ) -> str:
-    """Build the FFmpeg ``-vf`` filter chain for the chosen preset."""
+    """
+    Build the FFmpeg ``-vf`` filter chain for the chosen preset.
+
+    Keeps output strictly at exact even target dimensions (1080x1920 in 9:16 mode,
+    or source even dimensions otherwise) so micro-zoom never inflates pixel count
+    and memory usage on low-RAM VMs.
+    """
     preset_key = preset.strip().lower()
     if preset_key not in VALID_PRESETS:
         raise ValueError(f"Unsupported filter preset '{preset}'. Choose from {VALID_PRESETS}.")
 
     filters: list[str] = []
+
+    # Cap high-FPS sources (e.g. 60fps -> 30fps) before scaling/filtering to halve CPU & RAM.
+    if max_fps > 0 and src_fps > max_fps + 0.5:
+        filters.append(f"fps={max_fps}")
+
     if vertical_9_16:
+        # Target exact 1080x1920 with micro-zoom applied during the pad/crop step.
         filters.append(
             "scale=1080:1920:force_original_aspect_ratio=decrease,"
-            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black"
+            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
+            f"scale=trunc(iw*{params.crop_factor:.4f}/2)*2:"
+            f"trunc(ih*{params.crop_factor:.4f}/2)*2,"
+            "crop=1080:1920"
+        )
+    elif src_width and src_height and src_width > 0 and src_height > 0:
+        out_w = (src_width // 2) * 2
+        out_h = (src_height // 2) * 2
+        filters.append(
+            f"scale=trunc(iw*{params.crop_factor:.4f}/2)*2:"
+            f"trunc(ih*{params.crop_factor:.4f}/2)*2,"
+            f"crop={out_w}:{out_h}"
+        )
+    else:
+        filters.append(
+            f"scale=trunc(iw*{params.crop_factor:.4f}/2)*2:"
+            f"trunc(ih*{params.crop_factor:.4f}/2)*2,"
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2"
         )
 
-    # Micro-zoom + even crop for hardware/H.264 compatibility
-    filters.append(
-        f"scale=trunc(iw*{params.crop_factor:.4f}/2)*2:"
-        f"trunc(ih*{params.crop_factor:.4f}/2)*2,"
-        f"crop=trunc(iw/2)*2:trunc(ih/2)*2"
-    )
-
     if preset_key == "subtle":
-        filters.append("noise=alls=0.6:allf=t+u")
+        if enable_noise:
+            filters.append("noise=alls=0.6:allf=t+u")
         filters.append(
             f"eq=contrast={params.contrast_shift:.3f}"
             f":brightness={params.brightness_shift:.3f}"
@@ -195,7 +284,8 @@ def build_video_filter(
         )
         filters.append(f"setpts=PTS/{params.speed_factor:.4f}")
     elif preset_key == "balanced":
-        filters.append("noise=alls=0.8:allf=t+u")
+        if enable_noise:
+            filters.append("noise=alls=0.8:allf=t+u")
         filters.append(
             f"eq=contrast={params.contrast_shift:.3f}"
             f":brightness={params.brightness_shift:.3f}"
@@ -204,7 +294,8 @@ def build_video_filter(
         )
         filters.append(f"setpts=PTS/{params.speed_factor:.4f}")
     else:  # aggressive
-        filters.append("noise=alls=1.2:allf=t+u")
+        if enable_noise:
+            filters.append("noise=alls=1.2:allf=t+u")
         filters.append(
             f"eq=contrast={params.contrast_shift:.3f}"
             f":brightness={params.brightness_shift:.3f}"
@@ -249,6 +340,59 @@ def build_audio_filter(params: RenderParams, preset: str = "balanced") -> str:
     return ",".join(filters)
 
 
+def build_metadata_args(*, has_audio: bool) -> list[str]:
+    """Strip source metadata and inject fresh Adobe Premiere Pro metadata."""
+    creation_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    args = [
+        "-map_metadata",
+        "-1",
+        "-metadata",
+        f"creation_time={creation_time}",
+        "-metadata",
+        "title=",
+        "-metadata",
+        "artist=",
+        "-metadata",
+        "album=",
+        "-metadata",
+        "encoder=Adobe Premiere Pro 2024 (Windows)",
+        "-metadata",
+        "software=Adobe Premiere Pro CC 24.2.1 (Windows)",
+        "-metadata",
+        "encoded_by=Adobe Media Encoder CC 2024",
+        "-metadata",
+        "comment=Rendered in Adobe Premiere Pro CC",
+        "-metadata:s:v:0",
+        "handler_name=VideoHandler",
+    ]
+    if has_audio:
+        args.extend(["-metadata:s:a:0", "handler_name=SoundHandler"])
+    return args
+
+
+def build_stream_copy_command(
+    input_path: Path,
+    output_path: Path,
+    *,
+    has_audio: bool,
+) -> list[str]:
+    """Build a near-zero-RAM remux command that swaps container metadata without re-encoding."""
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(input_path),
+        "-c",
+        "copy",
+    ]
+    cmd.extend(build_metadata_args(has_audio=has_audio))
+    cmd.extend(["-movflags", "+faststart", "-progress", "pipe:1", str(output_path)])
+    return cmd
+
+
 def build_ffmpeg_command(
     input_path: Path,
     output_path: Path,
@@ -257,11 +401,28 @@ def build_ffmpeg_command(
     has_audio: bool,
     preset: str = DEFAULT_FILTER_PRESET,
     ffmpeg_preset: str = DEFAULT_FFMPEG_PRESET,
+    crf: int = DEFAULT_CRF,
+    audio_bitrate: str = DEFAULT_AUDIO_BITRATE,
+    threads: int = DEFAULT_THREADS,
+    x264_params: str = DEFAULT_X264_PARAMS,
     vertical_9_16: bool = False,
+    src_width: int | None = None,
+    src_height: int | None = None,
+    src_fps: float = 0.0,
+    max_fps: int = DEFAULT_MAX_FPS,
+    enable_noise: bool = DEFAULT_ENABLE_NOISE,
 ) -> list[str]:
-    """Assemble the complete studio-grade FFmpeg command line."""
-    vf = build_video_filter(params, preset=preset, vertical_9_16=vertical_9_16)
-    creation_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    """Assemble a low-RAM, social-media-ready FFmpeg command line."""
+    vf = build_video_filter(
+        params,
+        preset=preset,
+        vertical_9_16=vertical_9_16,
+        src_width=src_width,
+        src_height=src_height,
+        src_fps=src_fps,
+        max_fps=max_fps,
+        enable_noise=enable_noise,
+    )
 
     cmd: list[str] = [
         "ffmpeg",
@@ -270,12 +431,19 @@ def build_ffmpeg_command(
         "error",
         "-y",
         "-threads",
-        "0",
-        "-i",
-        str(input_path),
-        "-vf",
-        vf,
+        str(threads),
     ]
+    if threads > 0:
+        cmd.extend(
+            [
+                "-filter_threads",
+                str(threads),
+                "-filter_complex_threads",
+                str(threads),
+            ]
+        )
+
+    cmd.extend(["-i", str(input_path), "-vf", vf])
 
     if has_audio:
         af = build_audio_filter(params, preset=preset)
@@ -289,11 +457,11 @@ def build_ffmpeg_command(
             "-preset",
             ffmpeg_preset,
             "-crf",
-            "17",
+            str(crf),
             "-profile:v",
             "high",
             "-level",
-            "4.2",
+            "4.1",
             "-pix_fmt",
             "yuv420p",
             "-color_primaries",
@@ -306,40 +474,17 @@ def build_ffmpeg_command(
             "tv",
         ]
     )
+    if x264_params:
+        cmd.extend(["-x264-params", x264_params])
 
     # Audio encoding (only when source has an audio stream)
     if has_audio:
-        cmd.extend(["-c:a", "aac", "-b:a", "320k", "-ar", "48000"])
+        cmd.extend(["-c:a", "aac", "-b:a", audio_bitrate, "-ar", "48000"])
     else:
         cmd.append("-an")
 
     # Strip source metadata & inject fresh Adobe Premiere Pro metadata
-    cmd.extend(
-        [
-            "-map_metadata",
-            "-1",
-            "-metadata",
-            f"creation_time={creation_time}",
-            "-metadata",
-            "title=",
-            "-metadata",
-            "artist=",
-            "-metadata",
-            "album=",
-            "-metadata",
-            "encoder=Adobe Premiere Pro 2024 (Windows)",
-            "-metadata",
-            "software=Adobe Premiere Pro CC 24.2.1 (Windows)",
-            "-metadata",
-            "encoded_by=Adobe Media Encoder CC 2024",
-            "-metadata",
-            "comment=Rendered in Adobe Premiere Pro CC",
-            "-metadata:s:v:0",
-            "handler_name=VideoHandler",
-        ]
-    )
-    if has_audio:
-        cmd.extend(["-metadata:s:a:0", "handler_name=SoundHandler"])
+    cmd.extend(build_metadata_args(has_audio=has_audio))
 
     cmd.extend(
         [
@@ -393,6 +538,13 @@ async def process_video(
     job_id: int | str = "standalone",
     preset: str = DEFAULT_FILTER_PRESET,
     ffmpeg_preset: str = DEFAULT_FFMPEG_PRESET,
+    crf: int = DEFAULT_CRF,
+    audio_bitrate: str = DEFAULT_AUDIO_BITRATE,
+    threads: int = DEFAULT_THREADS,
+    x264_params: str = DEFAULT_X264_PARAMS,
+    max_fps: int = DEFAULT_MAX_FPS,
+    enable_noise: bool = DEFAULT_ENABLE_NOISE,
+    stream_copy: str = DEFAULT_STREAM_COPY,
     vertical_9_16: bool = False,
     timeout: int = DEFAULT_TIMEOUT_SEC,
     on_progress: ProgressCallback | None = None,
@@ -400,13 +552,13 @@ async def process_video(
     delete_input: bool = False,
 ) -> RenderResult:
     """
-    Re-render ``input_path`` into a unique, social-media-ready MP4 at ``output_path``.
+    Re-render (or fast-remux) ``input_path`` into a social-media-ready MP4 at ``output_path``.
 
     - Inspects source via ``ffprobe`` (handles missing audio streams gracefully).
-    - Applies randomized anti-fingerprint video/audio filters matching ``preset``.
-    - Strips source metadata and injects clean Adobe Premiere Pro metadata.
-    - Streams live progress (0-99%) from ``-progress pipe:1`` without blocking.
-    - Reads stdout and stderr concurrently to prevent pipe deadlocks.
+    - Supports ``stream_copy="auto"`` / ``"always"`` to skip re-encoding compatible clips.
+    - Uses low-RAM defaults tuned for 2 vCPU / 836 MiB RAM VMs (``-threads 1``,
+      ``-preset superfast``, ``-crf 23``, ``128k`` AAC, ``fps<=30``, noise disabled).
+    - Streams live progress (0-99%) from ``-progress pipe:1`` and logs avg ``fps`` / ``speed``.
     - Kills FFmpeg and cleans partial output on timeout or non-zero exit code.
     - Validates output with ``ffprobe`` before returning ``RenderResult``.
     """
@@ -416,41 +568,86 @@ async def process_video(
     if not src.exists():
         raise FileNotFoundError(f"Input video not found: {src}")
 
+    copy_mode = stream_copy.strip().lower()
+    if copy_mode not in VALID_STREAM_COPY_MODES:
+        raise ValueError(
+            f"Unsupported stream_copy mode '{stream_copy}'. Choose from {VALID_STREAM_COPY_MODES}."
+        )
+
     src_info = await asyncio.to_thread(get_video_info, src)
     if not src_info:
         raise RuntimeError(f"ffprobe failed to inspect input video: {src}")
 
     src_duration = float(src_info["duration"])
+    src_width = int(src_info["width"])
+    src_height = int(src_info["height"])
+    src_fps = float(src_info.get("fps") or 0.0)
     has_audio = bool(src_info.get("has_audio", False))
+
+    use_stream_copy = copy_mode == "always" or (
+        copy_mode == "auto" and is_stream_copy_compatible(src_info, vertical_9_16=vertical_9_16)
+    )
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     params = generate_render_params()
-    cmd = build_ffmpeg_command(
-        src,
-        dst,
-        params,
-        has_audio=has_audio,
-        preset=preset,
-        ffmpeg_preset=ffmpeg_preset,
-        vertical_9_16=vertical_9_16,
-    )
 
-    logger.info(
-        "Job %s: rendering %s -> %s (preset=%s, x264=%s, 9:16=%s, audio=%s, speed=%.4f, crop=%.4f)",
-        job_id,
-        src.name,
-        dst.name,
-        preset,
-        ffmpeg_preset,
-        vertical_9_16,
-        has_audio,
-        params.speed_factor,
-        params.crop_factor,
-    )
+    if use_stream_copy:
+        cmd = build_stream_copy_command(src, dst, has_audio=has_audio)
+        logger.info(
+            "Job %s: fast remux (-c copy) %s -> %s (mode=%s, %dx%d, %.2fs)",
+            job_id,
+            src.name,
+            dst.name,
+            copy_mode,
+            src_width,
+            src_height,
+            src_duration,
+        )
+    else:
+        cmd = build_ffmpeg_command(
+            src,
+            dst,
+            params,
+            has_audio=has_audio,
+            preset=preset,
+            ffmpeg_preset=ffmpeg_preset,
+            crf=crf,
+            audio_bitrate=audio_bitrate,
+            threads=threads,
+            x264_params=x264_params,
+            vertical_9_16=vertical_9_16,
+            src_width=src_width,
+            src_height=src_height,
+            src_fps=src_fps,
+            max_fps=max_fps,
+            enable_noise=enable_noise,
+        )
+        logger.info(
+            "Job %s: rendering %s -> %s (preset=%s, x264=%s, crf=%d, threads=%d, "
+            "noise=%s, 9:16=%s, src=%dx%d@%.1ffps, max_fps=%d, audio=%s, "
+            "speed=%.4f, crop=%.4f)",
+            job_id,
+            src.name,
+            dst.name,
+            preset,
+            ffmpeg_preset,
+            crf,
+            threads,
+            enable_noise,
+            vertical_9_16,
+            src_width,
+            src_height,
+            src_fps,
+            max_fps,
+            has_audio,
+            params.speed_factor,
+            params.crop_factor,
+        )
 
     if update_db:
         _update_job_status(job_id, "processing")
 
+    start_ts = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -458,21 +655,28 @@ async def process_video(
     )
 
     last_percent = -1
+    last_fps = ""
+    last_speed = ""
     stderr_chunks: list[bytes] = []
 
     async def _read_stdout() -> None:
-        nonlocal last_percent
+        nonlocal last_percent, last_fps, last_speed
         assert proc.stdout is not None
         while True:
             line = await proc.stdout.readline()
             if not line:
                 break
             text = line.decode("utf-8", errors="replace").strip()
-            if text.startswith("out_time_us=") and src_duration > 0:
+            if text.startswith("fps="):
+                last_fps = text.split("=", 1)[1].strip()
+            elif text.startswith("speed="):
+                last_speed = text.split("=", 1)[1].strip()
+            elif text.startswith("out_time_us=") and src_duration > 0:
                 val_str = text.split("=", 1)[1].strip()
                 if val_str.isdigit():
                     out_us = int(val_str)
-                    expected_us = src_duration * 1_000_000.0 / params.speed_factor
+                    speed_div = 1.0 if use_stream_copy else params.speed_factor
+                    expected_us = src_duration * 1_000_000.0 / speed_div
                     pct = int(min(99, max(0, (out_us / max(expected_us, 1.0)) * 100.0)))
                     if pct != last_percent:
                         last_percent = pct
@@ -541,6 +745,7 @@ async def process_video(
     if delete_input:
         _safe_unlink(src)
 
+    elapsed = time.monotonic() - start_ts
     result = RenderResult(
         job_id=job_id,
         file_path=dst,
@@ -550,12 +755,15 @@ async def process_video(
         height=int(out_info["height"]),
     )
     logger.info(
-        "Job %s: render complete (%dx%d, %.2fs, %d bytes)",
+        "Job %s: render complete (%dx%d, %.2fs, %d bytes, elapsed=%.2fs, fps=%s, speed=%s)",
         job_id,
         result.width,
         result.height,
         result.duration,
         result.file_size,
+        elapsed,
+        last_fps or "n/a",
+        last_speed or "n/a",
     )
     return result
 
