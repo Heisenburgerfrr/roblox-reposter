@@ -119,6 +119,43 @@ def enqueue_job(
         return int(cur.lastrowid)
 
 
+def claim_next_job_group() -> list[dict[str, Any]]:
+    """Atomically claim the oldest pending job AND any other pending jobs with the same source_url."""
+    now = _now_iso()
+    with get_conn() as conn:
+        first = conn.execute(
+            """
+            SELECT * FROM jobs
+            WHERE status = 'pending'
+            ORDER BY id ASC
+            LIMIT 1
+            """
+        ).fetchone()
+        if not first:
+            return []
+        url = first["source_url"]
+        rows = conn.execute(
+            """
+            SELECT * FROM jobs
+            WHERE status = 'pending' AND source_url = ?
+            ORDER BY id ASC
+            """,
+            (url,),
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE jobs SET status = 'downloading', updated_at = ? WHERE id IN ({placeholders})",
+            [now, *ids],
+        )
+        claimed: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["status"] = "downloading"
+            claimed.append(d)
+        return claimed
+
+
 def claim_next_job() -> dict[str, Any] | None:
     """Atomically claim the oldest pending job."""
     now = _now_iso()
