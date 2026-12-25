@@ -39,14 +39,16 @@ rollback() {
 git reset --hard "origin/${BRANCH}"
 chmod +x "${APP_DIR}/update.sh"
 
-echo "==> [3/6] Checking Python dependencies..."
+echo "==> [3/6] Checking Python dependencies & yt-dlp..."
 REQ_AFTER="$(sha256sum requirements.txt 2>/dev/null | awk '{print $1}' || echo 'none')"
 if [[ "$REQ_BEFORE" != "$REQ_AFTER" ]] && [[ -f requirements.txt ]]; then
   echo "requirements.txt changed — installing updated packages..."
   "$VENV_PIP" install --no-cache-dir -r requirements.txt || rollback
 else
-  echo "requirements.txt unchanged — skipping pip install."
+  echo "requirements.txt unchanged — skipping full pip install."
 fi
+# Always keep yt-dlp current for TikTok / IG / YT extractor fixes
+"$VENV_PIP" install --no-cache-dir -q -U yt-dlp || true
 
 echo "==> [4/6] Running Python syntax check..."
 "$VENV_PY" -m compileall -q . || rollback

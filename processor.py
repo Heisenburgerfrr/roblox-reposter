@@ -6,41 +6,106 @@ import logging
 import subprocess
 from pathlib import Path
 
+import requests
 import yt_dlp
+
+from config import SECRETS_DIR
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def _is_tiktok_url(url: str) -> bool:
+    u = url.lower()
+    return "tiktok.com" in u or "vm.tiktok.com" in u or "vt.tiktok.com" in u
+
+
+def _download_tiktok_tikwm(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str]:
+    """Fallback TikTok downloader via tikwm.com API when yt-dlp hits anti-bot blocks."""
+    logger.info("Job #%d: falling back to tikwm API for TikTok URL", job_id)
+    resp = requests.post(
+        "https://www.tikwm.com/api/",
+        data={"url": url, "hd": 1},
+        headers=DEFAULT_HEADERS,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("code") != 0 or not payload.get("data"):
+        raise RuntimeError(f"tikwm API failed: {payload.get('msg') or payload}")
+
+    data = payload["data"]
+    media_url = data.get("hdplay") or data.get("play") or data.get("wmplay")
+    if not media_url:
+        raise RuntimeError("tikwm API returned no downloadable video URL.")
+
+    title = str(data.get("title") or "Roblox Short").strip()
+    out_path = dest_dir / f"job_{job_id}_raw.mp4"
+
+    with requests.get(media_url, headers=DEFAULT_HEADERS, stream=True, timeout=60) as dl:
+        dl.raise_for_status()
+        with out_path.open("wb") as f:
+            for chunk in dl.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError("tikwm downloaded an empty file.")
+    return out_path, title
+
 
 def download_video(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str]:
-    """Download video (capped at 1080p to save RAM & egress) and return (path, title)."""
+    """Download video from YouTube, Instagram, or TikTok (capped at 1080p)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(dest_dir / f"job_{job_id}_raw.%(ext)s")
 
-    ydl_opts = {
+    ydl_opts: dict = {
         "outtmpl": out_template,
-        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best",
+        "format": (
+            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+            "best[height<=1080][ext=mp4]/best[height<=1080]/best"
+        ),
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "retries": 3,
         "socket_timeout": 30,
+        "http_headers": DEFAULT_HEADERS,
     }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        title = str(info.get("title") or "Roblox Short").strip()
-        filename = Path(ydl.prepare_filename(info))
-        mp4_path = filename.with_suffix(".mp4")
-        if mp4_path.exists():
-            return mp4_path, title
-        if filename.exists():
-            return filename, title
+    cookies_file = SECRETS_DIR / "cookies.txt"
+    if cookies_file.exists():
+        ydl_opts["cookiefile"] = str(cookies_file)
 
-    matches = list(dest_dir.glob(f"job_{job_id}_raw.*"))
-    if not matches:
-        raise FileNotFoundError(f"Download completed but no file found for job {job_id}")
-    return matches[0], title
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            title = str(info.get("title") or "Roblox Short").strip()
+            filename = Path(ydl.prepare_filename(info))
+            mp4_path = filename.with_suffix(".mp4")
+            if mp4_path.exists():
+                return mp4_path, title
+            if filename.exists():
+                return filename, title
+
+        matches = list(dest_dir.glob(f"job_{job_id}_raw.*"))
+        if not matches:
+            raise FileNotFoundError(f"Download completed but no file found for job {job_id}")
+        return matches[0], title
+    except Exception as ydl_exc:
+        if _is_tiktok_url(url):
+            logger.warning("yt-dlp failed for TikTok (%s); trying tikwm fallback.", ydl_exc)
+            return _download_tiktok_tikwm(url, dest_dir, job_id)
+        raise
 
 
 def standardize_video(

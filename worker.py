@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import time
 from pathlib import Path
@@ -45,32 +46,38 @@ def _get_bot_token() -> str:
     return _BOT_TOKEN_CACHE
 
 
+def _render_bar(pct: int, width: int = 10) -> str:
+    filled = max(0, min(width, round(width * pct / 100)))
+    return "▓" * filled + "░" * (width - filled)
+
+
+def _icon(platform: str) -> str:
+    return "📸" if platform == "instagram" else "▶️" if platform == "youtube" else "📺"
+
+
 def _send_or_edit_telegram(chat_id: int, text: str, msg_id: int | None = None) -> None:
     token = _get_bot_token()
     if not token:
         return
     base = f"https://api.telegram.org/bot{token}"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
     try:
         if msg_id:
             resp = _TG_SESSION.post(
                 f"{base}/editMessageText",
-                json={
-                    "chat_id": chat_id,
-                    "message_id": msg_id,
-                    "text": text,
-                    "disable_web_page_preview": True,
-                },
+                json={**payload, "message_id": msg_id},
                 timeout=15,
             )
             if resp.ok:
                 return
         _TG_SESSION.post(
             f"{base}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": text,
-                "disable_web_page_preview": True,
-            },
+            json=payload,
             timeout=15,
         )
     except Exception as exc:
@@ -103,15 +110,27 @@ def process_job(job: dict) -> None:
 
     raw_path: Path | None = None
     out_path: Path | None = None
+    badge = _icon(account.platform)
+    label = html.escape(account.label)
+    header = f"<b>{badge} Job #{job_id} · {label}</b>\n━━━━━━━━━━━━━━━━━━━━"
+
     try:
         # 1. Download
         logger.info("Job #%d: downloading %s", job_id, url)
-        _send_or_edit_telegram(chat_id, f"Job #{job_id} ({account.label}): Downloading...", msg_id)
+        _send_or_edit_telegram(
+            chat_id,
+            f"{header}\n⬇️ <b>Downloading video...</b>\n<code>{_render_bar(10)}</code> 10%",
+            msg_id,
+        )
         raw_path, title = download_video(url, TMP_DIR, job_id)
 
-        # 2. Re-render with studio-grade FFmpeg processor (anti-fingerprint + clean metadata)
+        # 2. Re-render with FFmpeg processor
         update_job(job_id, status="processing")
-        _send_or_edit_telegram(chat_id, f"Job #{job_id} ({account.label}): Processing...", msg_id)
+        _send_or_edit_telegram(
+            chat_id,
+            f"{header}\n⚙️ <b>Processing video...</b>\n<code>{_render_bar(25)}</code> 25%",
+            msg_id,
+        )
         out_path = TMP_DIR / f"job_{job_id}_ready.mp4"
 
         last_reported_pct = -20
@@ -123,16 +142,17 @@ def process_job(job: dict) -> None:
             if pct >= 99 or (pct - last_reported_pct >= 20 and now - last_reported_ts >= 3.0):
                 last_reported_pct = pct
                 last_reported_ts = now
+                overall = 25 + int(pct * 0.55)
                 _send_or_edit_telegram(
                     chat_id,
-                    f"Job #{job_id} ({account.label}): Processing... {pct}%",
+                    f"{header}\n⚙️ <b>Processing video...</b>\n<code>{_render_bar(overall)}</code> {overall}%",
                     msg_id,
                 )
 
         def _on_queue_wait(position: int) -> None:
             _send_or_edit_telegram(
                 chat_id,
-                f"Job #{job_id} ({account.label}): Waiting in render queue (#{position})...",
+                f"{header}\n⏳ <b>Waiting in render queue (#{position})...</b>\n<code>{_render_bar(20)}</code> 20%",
                 msg_id,
             )
 
@@ -157,7 +177,11 @@ def process_job(job: dict) -> None:
 
         # 3. Upload
         update_job(job_id, status="uploading")
-        _send_or_edit_telegram(chat_id, f"Job #{job_id} ({account.label}): Uploading...", msg_id)
+        _send_or_edit_telegram(
+            chat_id,
+            f"{header}\n⬆️ <b>Uploading to {html.escape(account.platform.capitalize())}...</b>\n<code>{_render_bar(85)}</code> 85%",
+            msg_id,
+        )
 
         if account.platform == "instagram":
             remote_id, remote_url = publish_reel(account, out_path, caption="")
@@ -173,9 +197,10 @@ def process_job(job: dict) -> None:
             remote_url=remote_url,
             error_message="",
         )
+        safe_url = html.escape(remote_url)
         _send_or_edit_telegram(
             chat_id,
-            f"Job #{job_id} ({account.label}) published!\n{remote_url}",
+            f"{header}\n✅ <b>Published!</b>\n<code>{_render_bar(100)}</code> 100%\n\n🔗 <a href=\"{safe_url}\">View Post</a>",
             msg_id,
         )
         logger.info("Job #%d published: %s", job_id, remote_url)
@@ -191,7 +216,7 @@ def process_job(job: dict) -> None:
         )
         _send_or_edit_telegram(
             chat_id,
-            f"Job #{job_id} ({account.label}) failed:\n{err}\n\nRetry with /retry {job_id}",
+            f"{header}\n❌ <b>Failed</b>\n<code>{html.escape(err[:280])}</code>\n\n🔁 Retry: <code>/retry {job_id}</code>",
             msg_id,
         )
     finally:

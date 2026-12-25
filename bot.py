@@ -281,12 +281,13 @@ async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Immediately queue the link for ALL configured accounts — zero confirmation clicks."""
     if not _is_allowed(update) or not update.message or not update.message.text:
         return
     match = URL_RE.search(update.message.text)
     if not match:
         await update.message.reply_text(
-            "🔗 Send a valid <b>http/https</b> video link, or tap <b>Menu</b> for commands.",
+            "🔗 Send a valid <b>YouTube, TikTok, or Instagram</b> video link, or tap <b>Menu</b>.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -300,35 +301,37 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    token = uuid.uuid4().hex[:10]
-    PENDING_URLS[token] = url
-    if len(PENDING_URLS) > 200:
-        PENDING_URLS.pop(next(iter(PENDING_URLS)), None)
+    targets = list(accounts.values())
+    chat_id = update.message.chat_id
+    display_url = html.escape(url if len(url) <= 85 else url[:82] + "...")
 
-    buttons: list[list[InlineKeyboardButton]] = []
-    row: list[InlineKeyboardButton] = []
-    for key, acc in accounts.items():
-        icon = _platform_icon(acc.platform)
-        row.append(InlineKeyboardButton(f"{icon} {acc.label}", callback_data=f"pick:{token}:{key}"))
-        if len(row) == 2:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
-
-    footer: list[InlineKeyboardButton] = []
-    if len(accounts) > 1:
-        footer.append(InlineKeyboardButton("🚀 Both / All", callback_data=f"pick:{token}:__all__"))
-    footer.append(InlineKeyboardButton("✖️ Cancel", callback_data=f"cancel:{token}"))
-    buttons.append(footer)
-
-    display_url = html.escape(url if len(url) <= 90 else url[:87] + "...")
-    await update.message.reply_text(
-        f"<b>📤 Ready to Publish</b>\n"
-        f"<code>{display_url}</code>\n\n"
-        "Choose target channel(s):",
+    # Send instant feedback card first so worker edits it live
+    status_msg = await update.message.reply_text(
+        f"<b>🚀 Starting Auto-Post</b>\n"
+        f"<code>{display_url}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "⏳ Queueing for " + ", ".join(html.escape(a.label) for a in targets) + "...",
         parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(buttons),
+        disable_web_page_preview=True,
+    )
+
+    ids = enqueue_jobs_batch(
+        telegram_chat_id=chat_id,
+        status_msg_id=status_msg.message_id,
+        source_url=url,
+        targets=[(acc.key, acc.platform) for acc in targets],
+    )
+    items = [
+        f"• {_platform_icon(acc.platform)} <b>#{jid}</b> — {html.escape(acc.label)}"
+        for jid, acc in zip(ids, targets)
+    ]
+    await status_msg.edit_text(
+        f"<b>🚀 Auto-Post Queued</b>\n"
+        f"<code>{display_url}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        + "\n".join(items)
+        + "\n\n<i>⬇️ Starting now...</i>",
+        parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
 
