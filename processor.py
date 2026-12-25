@@ -65,7 +65,7 @@ def _download_tiktok_tikwm(url: str, dest_dir: Path, job_id: int) -> tuple[Path,
 
 
 def download_video(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str, str]:
-    """Download video from YouTube, Instagram, or TikTok (capped at 1080p).
+    """Download video in maximum available quality from YouTube, Instagram, or TikTok.
     Returns (file_path, title, caption).
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -73,10 +73,9 @@ def download_video(url: str, dest_dir: Path, job_id: int) -> tuple[Path, str, st
 
     ydl_opts: dict = {
         "outtmpl": out_template,
-        "format": (
-            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-            "best[height<=1080][ext=mp4]/best[height<=1080]/best"
-        ),
+        # Grab the absolute highest resolution & bitrate available, then merge to MP4.
+        "format": "bestvideo*+bestaudio/best",
+        "format_sort": ["res", "fps", "vbr", "abr", "vcodec:h264", "acodec:m4a"],
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
